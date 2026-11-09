@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Run as root:
-#   run.sh [cpu] [iterations] [sleep_us] [busy_ms]
-# cpu defaults to the first nohz_full CPU.
+#   [TRACE_OUT=file] run.sh [cpu] [iterations] [sleep_us] [busy_ms]
+# cpu defaults to the first nohz_full CPU. The raw trace is kept in
+# TRACE_OUT (default /tmp/nohz_user_tick.trace).
 #
 # Counts ticks (tick_nohz_handler expirations) on <cpu> and how many of
 # them hit the userspace busy windows of nohz_user_tick. Each tick stop
@@ -22,7 +23,7 @@ ITERS=${2:-200}
 SLEEP_US=${3:-100}
 BUSY_MS=${4:-10}
 T=/sys/kernel/tracing
-OUT=/tmp/nohz_user_tick.trace
+OUT=${TRACE_OUT:-/tmp/nohz_user_tick.trace}
 
 if [ -z "$CPU" ]; then
 	echo "no nohz_full CPU, pass one explicitly" >&2

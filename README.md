@@ -98,8 +98,13 @@ The CPUs are taken from `/sys/devices/system/cpu/nohz_full` and
 To test a module built elsewhere, set `KO=/path/to/nohz_poll_timer_test.ko`.
 
 The whole run takes about 30 seconds. The script exits with status 0 only
-if no check fails. The full output of every test goes to
-`/tmp/nohz_suite.log`.
+if no check fails.
+
+Each run writes to its own directory, `OUT` (default
+`/tmp/nohz_suite-<date>`, set `OUT=/path` to choose): `suite.log` with the
+full output of every test, and the raw trace of the CPU under test for each
+check, e.g. `t2-two-queued-timers.trace`. Keeping these lets you compare a
+failing run with a passing one event by event.
 
 Run it a second time without `idle=poll` as a control: every check should
 pass on any kernel, and T4 is skipped.
@@ -157,4 +162,5 @@ T1 user tick after idle   PASS  user_ticks=0/200 windows (max 4), idle_ticks=0, 
 - T5 takes a CPU offline and back online. Pass a `hotplug_cpu` that nothing
   else uses; with a single `nohz_full` CPU it is skipped.
 - The tracing state is changed: events are enabled during the tests and the
-  trace buffer of the CPU under test is enlarged to 8MB.
+  trace buffer of the CPU under test is enlarged to 8MB. The T3 traces are
+  the largest (about 2MB each), since the tick runs during those checks.

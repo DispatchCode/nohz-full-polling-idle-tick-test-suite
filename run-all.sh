@@ -15,13 +15,30 @@
 #                   (default: second nohz_full CPU, T5 is skipped if none)
 #
 # T1 fails on unpatched kernels: that is the bug being fixed.
-# The full log goes to /tmp/nohz_suite.log.
+#
+# Each run writes to its own directory, OUT (default
+# /tmp/nohz_suite-<date>): suite.log with the full output, and one raw
+# trace per check (<check-name>.trace), to compare runs.
 
 DIR=$(dirname "$(readlink -f "$0")")
 KO=${KO:-$DIR/nohz_poll_timer_test/nohz_poll_timer_test.ko}
 USER_TICK=$DIR/nohz_user_tick_test/run.sh
 DEP=$DIR/nohz_dep_test/nohz_dep_test
-LOG=/tmp/nohz_suite.log
+T=/sys/kernel/tracing
+OUT_DEFAULT=
+if [ -z "$OUT" ]; then
+	OUT=/tmp/nohz_suite-$(date +%Y%m%d-%H%M%S)
+	OUT_DEFAULT=1
+fi
+LOG=$OUT/suite.log
+
+# Events traced on the CPU under test during the timer checks: the tick,
+# timer_list timers, and what makes a polling CPU leave idle
+TIMER_EVENTS="timer/timer_start timer/timer_expire_entry timer/hrtimer_start
+timer/hrtimer_expire_entry timer/tick_stop irq_vectors/local_timer_entry
+irq_vectors/irq_work_entry irq_vectors/call_function_single_entry
+irq_vectors/reschedule_entry sched/sched_wake_idle_without_ipi
+csd/csd_function_entry"
 
 # Max lateness accepted for a timer_list timer, against its programmed
 # expiry. One jiffy is normal (the timer wheel rounds the expiry up); a
@@ -86,6 +103,37 @@ in_range()
 	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
+# trace_file <name>: trace file of a check, e.g. "T2 two queued timers" ->
+# $OUT/t2-two-queued-timers.trace
+trace_file()
+{
+	printf '%s/%s.trace' "$OUT" \
+		"$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '-' | sed 's/-$//')"
+}
+
+# trace_start <cpu>: trace TIMER_EVENTS, keeping only <cpu>'s buffer large
+trace_start()
+{
+	echo 0 > $T/tracing_on
+	echo 0 > $T/events/enable
+	echo > $T/trace
+	echo 1 > $T/options/irq-info
+	echo 8192 > $T/per_cpu/cpu$1/buffer_size_kb
+	for e in $TIMER_EVENTS; do
+		# Some events are architecture specific
+		[ -e $T/events/$e/enable ] && echo 1 > $T/events/$e/enable
+	done
+	echo 1 > $T/tracing_on
+}
+
+# trace_save <cpu> <file>: stop tracing and keep <cpu>'s trace
+trace_save()
+{
+	echo 0 > $T/tracing_on
+	grep -v '^#' $T/per_cpu/cpu$1/trace > "$2"
+	echo 0 > $T/events/enable
+}
+
 # run_logged <name> <command...>: run a command, append its output to the
 # log and set RES to its RESULT line (empty on failure)
 run_logged()
@@ -101,7 +149,7 @@ run_logged()
 # check_user_tick <name> <cpu> <iters>: no tick in the userspace windows
 check_user_tick()
 {
-	run_logged "$1" "$USER_TICK" "$2" "$3" 100 10
+	run_logged "$1" env TRACE_OUT="$(trace_file "$1")" "$USER_TICK" "$2" "$3" 100 10
 	if [ -z "$RES" ]; then
 		report "$1" FAIL "no result, see $LOG"
 		return
@@ -121,10 +169,14 @@ check_timer()
 {
 	before=$(dmesg | wc -l)
 	echo "### $1: insmod cpu=$2 mode=$3 delay_ms=$4 iters=$5 second_ms=${6:-0}" >> $LOG
+	trace_start "$2"
 	if ! taskset -c "$HK" insmod "$KO" cpu="$2" mode="$3" delay_ms="$4" iters="$5" second_ms="${6:-0}" >> $LOG 2>&1; then
+		trace_save "$2" /dev/null
 		report "$1" FAIL "insmod failed (module built for another kernel?), see $LOG"
 		return
 	fi
+	# Before rmmod, so that the module's functions show by name
+	trace_save "$2" "$(trace_file "$1")"
 	rmmod nohz_poll_timer_test
 	new=$(dmesg | tail -n +$((before + 1)) | grep nohz_poll_timer_test)
 	echo "$new" >> $LOG
@@ -147,7 +199,9 @@ check_timer()
 # check_prof <name>: the POSIX CPU timer dependency restarts the tick
 check_prof()
 {
+	trace_start "$CPU"
 	run_logged "$1" "$DEP" prof "$CPU" 100 100 20 10
+	trace_save "$CPU" "$(trace_file "$1")"
 	sig=$(val signals "$RES")
 	exp=$(val expected "$RES")
 	if [ -z "$exp" ] || [ "$exp" -le 0 ]; then
@@ -160,7 +214,9 @@ check_prof()
 # check_share <name>: the scheduler dependency restarts the tick
 check_share()
 {
+	trace_start "$CPU"
 	run_logged "$1" taskset -c "$HK" "$DEP" share "$CPU" 200 2000
+	trace_save "$CPU" "$(trace_file "$1")"
 	s0=$(val share0 "$RES")
 	s1=$(val share1 "$RES")
 	n0=$(val nivcsw0 "$RES")
@@ -183,7 +239,7 @@ check_housekeeping()
 		report "$1" SKIP "needs idle=poll"
 		return
 	fi
-	run_logged "$1" "$USER_TICK" "$HK" 40 50000 5
+	run_logged "$1" env TRACE_OUT="$(trace_file "$1")" "$USER_TICK" "$HK" 40 50000 5
 	if [ -z "$RES" ]; then
 		report "$1" FAIL "no result, see $LOG"
 		return
@@ -255,6 +311,12 @@ echo "nohz_full:   $NOHZ"
 echo "cpuidle:     $(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null)"
 echo "cpus:        test=$CPU housekeeping=$HK hotplug=$HP"
 echo "module:      $KO"
+echo "output:      $OUT"
+if [ -n "$OUT_DEFAULT" ] && grep -q virtme /proc/cmdline; then
+	echo "WARNING: OUT is not set, so the output stays inside the guest and is"
+	echo "         lost on exit: boot vng with --rwdir <dir> and run"
+	echo "         'export OUT=<dir>/<run>' (or 'OUT=<dir>/<run> run-all.sh')."
+fi
 echo
 
 if [ "$(id -u)" != 0 ]; then
@@ -281,6 +343,8 @@ if [ $POLL = 0 ]; then
 	echo
 fi
 
+mkdir -p "$OUT" || exit 1
+[ -e $T/trace ] || mount -t tracefs nodev $T || exit 1
 : > $LOG
 DMESG_START=$(dmesg | wc -l)
 
@@ -309,5 +373,6 @@ check_hotplug
 check_warnings "T6 kernel warnings"
 
 echo
-echo "passed=$PASS failed=$FAIL skipped=$SKIP   (log: $LOG)"
+echo "passed=$PASS failed=$FAIL skipped=$SKIP"
+echo "output:  $OUT (suite.log and one .trace per check)"
 [ $FAIL -eq 0 ]
