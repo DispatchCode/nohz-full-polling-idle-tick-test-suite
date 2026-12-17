@@ -23,6 +23,7 @@
 DIR=$(dirname "$(readlink -f "$0")")
 KO=${KO:-$DIR/nohz_poll_timer_test/nohz_poll_timer_test.ko}
 USER_TICK=$DIR/nohz_user_tick_test/run.sh
+USER_TICK_BIN=$DIR/nohz_user_tick_test/nohz_user_tick
 DEP=$DIR/nohz_dep_test/nohz_dep_test
 T=/sys/kernel/tracing
 OUT_DEFAULT=
@@ -158,7 +159,7 @@ check_user_tick()
 	user=$(val user_ticks "$RES")
 	max=$((win / 50))
 	[ $max -lt 2 ] && max=2
-	detail="user_ticks=$user/$win windows (max $max), idle_ticks=$(val idle_ticks "$RES"), stops irq/idle/task=$(val stops_irq "$RES")/$(val stops_idle "$RES")/$(val stops_task "$RES")"
+	detail="user_ticks=$user/$win windows (max $max), idle_ticks=$(val idle_ticks "$RES"), stops irq/idle/task=$(val stops_irq "$RES")/$(val stops_idle "$RES")/$(val stops_task "$RES"), user_irq_work=$(val user_irq_work "$RES")"
 	[ "$(val lost "$RES")" = 1 ] && detail="$detail, TRACE OVERFLOW"
 	judge "$1" "$detail" [ "$user" -le $max ]
 }
@@ -279,6 +280,122 @@ check_hotplug()
 	check_timer "T5 timer remote after hotplug" "$HP" remote 10 10
 }
 
+# spin_start <cpu>: keep <cpu> busy in userspace until spin_stop
+spin_start()
+{
+	"$DEP" spin "$1" 120 &
+	SPIN=$!
+	# Let the tick stop on the busy CPU
+	sleep 0.3
+}
+
+spin_stop()
+{
+	kill "$SPIN" 2> /dev/null
+	wait "$SPIN" 2> /dev/null
+}
+
+# check_perf_dep <name> <busy>: the tick stops by itself once a tick
+# dependency is cleared, which doesn't kick the CPU. busy=0 leaves the CPU
+# idle (polling with idle=poll), busy=1 keeps it busy in userspace, where
+# the tick also stops on return to userspace.
+check_perf_dep()
+{
+	name=$1
+	busy=$2
+	file=$(trace_file "$name")
+	[ "$busy" = 1 ] && spin_start "$CPU"
+	trace_start "$CPU"
+	run_logged "$name" "$DEP" perf "$HK" 200 500
+	echo 0 > $T/tracing_on
+	# Merged trace: the CPU under test, plus the markers from $HK
+	awk -v c="$CPU" '/tracing_mark_write/ { print; next }
+	{
+		for (i = 2; i <= NF; i++)
+			if ($i ~ /^\[[0-9]+\]$/) {
+				if (substr($i, 2) + 0 == c)
+					print
+				break
+			}
+	}' $T/trace > "$file"
+	echo 0 > $T/events/enable
+	[ "$busy" = 1 ] && spin_stop
+	if [ -z "$RES" ]; then
+		report "$name" FAIL "no result (perf_event_open failed?), see $LOG"
+		return
+	fi
+	r=$(awk '
+	function ts(   i) {
+		for (i = 1; i <= NF; i++)
+			if ($i ~ /^[0-9]+\.[0-9]+:$/)
+				return substr($i, 1, length($i) - 1) + 0
+		return 0
+	}
+	/tracing_mark_write: DEP_SET/		{ phase = 1; next }
+	/tracing_mark_write: DEP_CLEAR$/	{ phase = 2; t_clear = ts(); next }
+	/tracing_mark_write: DEP_CLEARED/	{ phase = 3; next }
+	/tracing_mark_write: DEP_END/		{ phase = 4; next }
+	/hrtimer_expire_entry:.*function=(tick_nohz_handler|tick_sched_timer) / {
+		if (phase == 1)
+			hold++
+		else if (phase == 3)
+			after++
+	}
+	/tick_stop: success=1/ {
+		if (phase >= 2 && phase <= 3 && stop_us < 0)
+			stop_us = int((ts() - t_clear) * 1000000)
+	}
+	/irq_work_entry:/ { if (phase == 3) irq_work++ }
+	/LOST [0-9]+ EVENTS/ { lost = 1 }
+	BEGIN { stop_us = -1 }
+	END {
+		printf "hold=%d after=%d stop_us=%d irq_work=%d lost=%d\n",
+		       hold, after, stop_us, irq_work, lost
+	}' "$file")
+	hold=$(val hold " $r")
+	after=$(val after " $r")
+	detail="ticks while set=$hold, after clear=$after (max 5), stop_after_clear_us=$(val stop_us " $r"), irq_work_after=$(val irq_work " $r")"
+	[ "$(val lost " $r")" = 1 ] && detail="$detail, TRACE OVERFLOW"
+	# Dynticks idle (no idle=poll) ignores tick dependencies: the tick only
+	# has to run while the dependency is set when polling or busy
+	need_hold=0
+	[ $POLL = 1 ] || [ "$busy" = 1 ] && need_hold=1
+	if [ $need_hold = 1 ] && [ "$hold" -lt 10 ]; then
+		report "$name" FAIL "$detail: the dependency did not restart the tick"
+		return
+	fi
+	judge "$name" "$detail" [ "$after" -le 5 ]
+}
+
+# cpu_stat <cpu>: "busy idle" jiffies of <cpu> from /proc/stat
+cpu_stat()
+{
+	awk -v c="cpu$1" '$1 == c {
+		print $2 + $3 + $4 + $7 + $8 + $9, $5 + $6
+	}' /proc/stat
+}
+
+# check_idle_acct <name>: the idle time of a CPU alternating 1ms sleeps
+# and 1ms of userspace work is accounted as idle, about half of the time
+check_idle_acct()
+{
+	# No events, but tracing on for the workload's trace_marker writes
+	echo 0 > $T/events/enable
+	echo 1 > $T/tracing_on
+	set -- "$1" $(cpu_stat "$CPU")
+	run_logged "$1" "$USER_TICK_BIN" "$CPU" 1000 1000 1
+	set -- "$1" "$2" "$3" $(cpu_stat "$CPU")
+	echo 0 > $T/tracing_on
+	busy=$(($4 - $2))
+	idle=$(($5 - $3))
+	if [ $((busy + idle)) -le 0 ]; then
+		report "$1" FAIL "no time accounted, see $LOG"
+		return
+	fi
+	pm=$((idle * 1000 / (busy + idle)))
+	judge "$1" "idle=$idle busy=$busy jiffies, idle share=$pm permille (300-700)" in_range $pm 300 700
+}
+
 # check_warnings <name>: no kernel warnings since the suite started
 check_warnings()
 {
@@ -331,7 +448,7 @@ if [ -z "$HK" ] || in_cpulist "$HK" "$NOHZ" || ! in_cpulist "$HK" "$ONLINE"; the
 	echo "no usable housekeeping CPU ('$HK'): it must be online and not nohz_full" >&2
 	exit 1
 fi
-for f in "$USER_TICK" "$DEP" "$KO"; do
+for f in "$USER_TICK" "$USER_TICK_BIN" "$DEP" "$KO"; do
 	if [ ! -e "$f" ]; then
 		echo "missing $f, run make in $DIR first" >&2
 		exit 1
@@ -359,6 +476,14 @@ check_timer "T2 timer local enqueue" "$CPU" local 10 20
 check_timer "T2 timer local enqueue, 1ms" "$CPU" local 1 20
 check_timer "T2 two queued timers" "$CPU" remote 10 10 30
 
+# T2, busy: the same with the CPU busy in userspace. When the stopped tick
+# fires for the first timer, return to userspace doesn't re-evaluate a
+# stopped tick: the second timer must be programmed from the tick handler
+spin_start "$CPU"
+check_timer "T2 timer remote enqueue, busy CPU" "$CPU" remote 10 20
+check_timer "T2 two queued timers, busy CPU" "$CPU" remote 10 10 30
+spin_stop
+
 # T3: tick dependencies still restart the tick after idle
 check_prof "T3 POSIX CPU timer dependency"
 check_share "T3 scheduler dependency"
@@ -368,6 +493,13 @@ check_housekeeping "T4 housekeeping CPU unchanged"
 
 # T5: CPU hotplug of a nohz_full CPU
 check_hotplug
+
+# T7: the tick stops by itself after a tick dependency is cleared
+check_perf_dep "T7 dependency clear, idle CPU" 0
+check_perf_dep "T7 dependency clear, busy CPU" 1
+
+# T8: idle time accounting on the nohz_full CPU
+check_idle_acct "T8 idle accounting"
 
 # T6: no kernel warnings during the run
 check_warnings "T6 kernel warnings"

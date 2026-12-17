@@ -16,16 +16,32 @@
  *        preempted and share the CPU. Shares are in permille of run_ms.
  *          nohz_dep_test share <cpu> [idle_ms] [run_ms]
  *
- * Both print a "RESULT ..." line.
+ * perf:  sets and clears the global perf tick dependency
+ *        (TICK_DEP_BIT_PERF_EVENTS) by opening and closing a frequency
+ *        based event on another CPU. Setting it kicks every nohz_full CPU,
+ *        clearing it kicks none: the tick has to stop by itself. Writes
+ *        DEP_SET, DEP_CLEAR (right before the clear), DEP_CLEARED (right
+ *        after it) and DEP_END to trace_marker, to tell from the trace when
+ *        the tick should run and when it should be stopped.
+ *          nohz_dep_test perf <event_cpu> [hold_ms] [after_ms]
+ *
+ * spin:  busy loops in userspace, without syscalls, on the CPU for at most
+ *        max_s seconds (until killed), to test with a busy nohz_full CPU.
+ *          nohz_dep_test spin <cpu> [max_s]
+ *
+ * prof, share and perf print a "RESULT ..." line.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/perf_event.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -200,6 +216,64 @@ static int do_share(int cpu, long idle_ms, long run_ms)
 	return 0;
 }
 
+#define MARKER "/sys/kernel/tracing/trace_marker"
+
+static void marker(int fd, const char *s)
+{
+	if (write(fd, s, strlen(s)) < 0)
+		perror("trace_marker");
+}
+
+static int do_perf(int event_cpu, long hold_ms, long after_ms)
+{
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_SOFTWARE,
+		.size = sizeof(attr),
+		/*
+		 * A frequency based event takes the global tick dependency.
+		 * Not cpu-clock/task-clock: they turn the frequency into a
+		 * fixed period and don't take it.
+		 */
+		.config = PERF_COUNT_SW_PAGE_FAULTS,
+		.freq = 1,
+		.sample_freq = 100,
+		.sample_type = PERF_SAMPLE_IP,
+	};
+	int mfd, efd;
+
+	pin(event_cpu);
+	mfd = open(MARKER, O_WRONLY);
+	if (mfd < 0) {
+		perror(MARKER);
+		return 1;
+	}
+
+	marker(mfd, "DEP_SET");
+	efd = syscall(SYS_perf_event_open, &attr, -1, event_cpu, -1, 0);
+	if (efd < 0) {
+		perror("perf_event_open");
+		return 1;
+	}
+	usleep(hold_ms * 1000);
+	/* The dependency is cleared, without any kick, when the event is freed */
+	marker(mfd, "DEP_CLEAR");
+	close(efd);
+	marker(mfd, "DEP_CLEARED");
+	usleep(after_ms * 1000);
+	marker(mfd, "DEP_END");
+	close(mfd);
+
+	printf("RESULT hold_ms=%ld after_ms=%ld\n", hold_ms, after_ms);
+	return 0;
+}
+
+static int do_spin(int cpu, long max_s)
+{
+	pin(cpu);
+	busy_until(now_ns(CLOCK_MONOTONIC) + max_s * 1000 * NSEC_PER_MSEC);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int cpu;
@@ -207,8 +281,10 @@ int main(int argc, char **argv)
 	if (argc < 3) {
 		fprintf(stderr,
 			"usage: %s prof <cpu> [iters] [sleep_us] [busy_ms] [interval_ms]\n"
-			"       %s share <cpu> [idle_ms] [run_ms]\n",
-			argv[0], argv[0]);
+			"       %s share <cpu> [idle_ms] [run_ms]\n"
+			"       %s perf <event_cpu> [hold_ms] [after_ms]\n"
+			"       %s spin <cpu> [max_s]\n",
+			argv[0], argv[0], argv[0], argv[0]);
 		return 1;
 	}
 	cpu = atoi(argv[2]);
@@ -223,6 +299,13 @@ int main(int argc, char **argv)
 		return do_share(cpu,
 				argc > 3 ? atol(argv[3]) : 200,
 				argc > 4 ? atol(argv[4]) : 2000);
+
+	if (!strcmp(argv[1], "perf"))
+		return do_perf(cpu,
+			       argc > 3 ? atol(argv[3]) : 200,
+			       argc > 4 ? atol(argv[4]) : 500);
+	if (!strcmp(argv[1], "spin"))
+		return do_spin(cpu, argc > 3 ? atol(argv[3]) : 60);
 
 	fprintf(stderr, "unknown mode %s\n", argv[1]);
 	return 1;
